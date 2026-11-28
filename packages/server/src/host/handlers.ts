@@ -393,7 +393,10 @@ export function releaseDisabledExtensionQueries(): void {
 	extensionQueries.releaseDisabled();
 }
 
+type ReviewFileWriter = (workspace: Workspace, path: string) => Promise<string | undefined>;
+
 export interface RequestContext {
+	reviewFileWriter?: ReviewFileWriter;
 	clientKey: string;
 	/** The socket's advertised protocol; absent for in-process callers, who speak the current one. */
 	protocolVersion?: number;
@@ -588,13 +591,27 @@ async function sendToFileChat(
 	comments: ReviewComment[],
 	opts: { model?: WireModel; thinkingLevel?: ThinkingLevel; sessionId?: string },
 	capture: AdditionalAnalyticsCapture | null,
+	fileWriter?: ReviewFileWriter,
 ): Promise<ReviewSendResult> {
 	const ids = comments.map((c) => c.id);
 	const pkg = await buildSendPackage(workspaceId, comments);
 	const ws = getWorkspace(workspaceId);
 	const first = comments[0];
 	const path = first ? reviewSessionKey(first) : REVIEW_LEVEL_KEY;
-	const existing = opts.sessionId ?? (await fileReviewSession(workspaceId, path));
+	const existing =
+		opts.sessionId ??
+		(await fileReviewSession(workspaceId, path)) ??
+		(path &&
+		fileWriter &&
+		comments.every(
+			({ anchor }) =>
+				anchor?.side === "worktree" &&
+				(anchor.scope === undefined ||
+					anchor.scope.kind === "branch" ||
+					anchor.scope.kind === "uncommitted"),
+		)
+			? await fileWriter(ws, path)
+			: undefined);
 	if (existing && (await ensureSessionAttached(existing, workspaceId, ws.worktreePath))) {
 		await markCommentsSent(workspaceId, ids, existing);
 		fireReviewPrompt(workspaceId, comments, existing, pkg, capture, followUpSession);
@@ -1806,19 +1823,25 @@ const handlers: WsHandlers = {
 			return { ok: true } as const;
 		});
 	},
-	"review.sendComment": (p) => {
+	"review.sendComment": (p, ctx) => {
 		const capture = additionalCapture();
 		return withReviewLock(p.workspaceId, async () =>
-			sendToFileChat(p.workspaceId, await sendableComments(p.workspaceId, [p.id]), p, capture),
+			sendToFileChat(
+				p.workspaceId,
+				await sendableComments(p.workspaceId, [p.id]),
+				p,
+				capture,
+				ctx.reviewFileWriter,
+			),
 		);
 	},
-	"review.sendBatch": (p) => {
+	"review.sendBatch": (p, ctx) => {
 		const capture = additionalCapture();
 		return withReviewLock(p.workspaceId, async () => {
 			const comments = await sendableComments(p.workspaceId, p.commentIds);
 			const sessions: ReviewSendResult[] = [];
 			for (const group of reviewSendGroups(comments, p.sessionId)) {
-				sessions.push(await sendToFileChat(p.workspaceId, group, p, capture));
+				sessions.push(await sendToFileChat(p.workspaceId, group, p, capture, ctx.reviewFileWriter));
 			}
 			if (sessions.length === 0) throw new Error("No draft comments to send.");
 			return { sessions };
